@@ -1138,7 +1138,9 @@ function addControlPanel() {
             makeOptionButton('IPYNB (no outputs)',    () => downloadNotebookAsIPYNB(false)),
             makeOptionButton('HTML (Jupyter webpage)', () => downloadNotebookAsHTML()),
             makeOptionButton('PDF (print dialog)',     () => printNotebookAsPDF()),
-            makeOptionButton('TXT', downloadNotebookText),
+            makeOptionButton('Jupytext (.md)',          () => downloadNotebookAsJupytext('md')),
+            makeOptionButton('Jupytext (.py, percent)', () => downloadNotebookAsJupytext('percent')),
+            makeOptionButton('TXT (legacy custom format)', downloadNotebookText),
             makeOptionButton('SAGE (code only)', downloadAllCodeAsSage),
             makeOptionButton('SAGE (code only, minified / base64)', downloadAllCodeAsMinifiedSage)
         ];
@@ -1147,11 +1149,13 @@ function addControlPanel() {
         // ---- Import section (former Import Format menu) ----
         popup.appendChild(makeSectionLabel('Import'));
         popup.appendChild(makeOptionButton('IPYNB', () => pickFile('.ipynb', importFromIPYNB)));
-        popup.appendChild(makeOptionButton('TXT', () => pickFile('.txt', importNotebookFromFile)));
+        popup.appendChild(makeOptionButton('Jupytext (.md)', () => pickFile('.md', f => importFromJupytext(f, 'md'))));
+        popup.appendChild(makeOptionButton('Jupytext (.py, percent)', () => pickFile('.py', f => importFromJupytext(f, 'percent'))));
+        popup.appendChild(makeOptionButton('TXT (legacy custom format)', () => pickFile('.txt', importNotebookFromFile)));
 
-        // ---- Drag & drop zone for .ipynb / .txt ----
+        // ---- Drag & drop zone for .ipynb / .md / .py / .txt ----
         const dropZone = document.createElement('div');
-        dropZone.textContent = 'Drag & drop .ipynb or .txt file here';
+        dropZone.textContent = 'Drag & drop .ipynb, .md, .py or .txt file here';
         dropZone.style.cssText = 'margin-top:16px;padding:18px 10px;border:2px dashed #bbb;border-radius:6px;' +
             'color:#888;font-size:0.9em;transition:border-color 0.2s, background-color 0.2s;';
         popup.appendChild(dropZone);
@@ -1182,11 +1186,17 @@ function addControlPanel() {
             if (name.endsWith('.ipynb')) {
                 closePopup();
                 importFromIPYNB(file);
+            } else if (name.endsWith('.md')) {
+                closePopup();
+                importFromJupytext(file, 'md');
+            } else if (name.endsWith('.py')) {
+                closePopup();
+                importFromJupytext(file, 'percent');
             } else if (name.endsWith('.txt')) {
                 closePopup();
                 importNotebookFromFile(file);
             } else {
-                alert('Unsupported file type. Please drop a .ipynb or .txt file.');
+                alert('Unsupported file type. Please drop a .ipynb, .md, .py or .txt file.');
             }
         });
 
@@ -5483,6 +5493,353 @@ function importFromIPYNB(file) {
         } catch (error) {
             console.error('Error importing IPYNB:', error);
             alert('Failed to import Jupyter notebook. Ensure it\'s a valid .ipynb file.');
+        }
+    };
+    reader.readAsText(file);
+}
+
+// ============================================================
+// JUPYTEXT EXPORT / IMPORT  (percent .py and markdown .md)
+// ============================================================
+//
+// Jupytext stores a notebook as plain text:
+//   * percent  (.py) : "# %%" code-cell markers and "# %% [markdown]"
+//                      markdown cells (every markdown line prefixed with "# "),
+//   * markdown (.md) : a YAML front-matter block, prose markdown cells and
+//                      fenced code cells (```sage).
+//
+// These helpers let the notebook round-trip through both standard jupytext
+// formats so it can be edited as ordinary text, version-controlled, opened by
+// jupytext / VS Code / Jupyter, etc. Format details were validated against
+// jupytext 1.19.x.
+
+const JUPYTEXT_VERSION = '1.16.0';
+const JUPYTEXT_KERNEL = { display_name: 'SageMath', language: 'sage', name: 'sagemath' };
+
+// Return the notebook as an ordered array of { type, source } cells.
+// type: 'markdown' | 'code'; source: raw text (without any "In[n]:" prefix).
+function collectNotebookCellsForJupytext() {
+    const cells = document.querySelectorAll('.nb-cell');
+    const result = [];
+    let codeIndex = 0;
+
+    cells.forEach(cell => {
+        if (cell.classList.contains('nb-markdown-cell')) {
+            let content = '';
+            if (cell.cmEditor) {
+                content = cell.cmEditor.getValue();
+            } else {
+                const textarea = cell.querySelector('textarea');
+                if (textarea) content = textarea.value || textarea.getAttribute('data-original') || '';
+            }
+            content = String(content == null ? '' : content).replace(/[\u200B-\u200D\uFEFF]/g, '');
+            result.push({ type: 'markdown', source: content });
+        } else if (cell.classList.contains('nb-code-cell')) {
+            let code = getCodeFromCell(cell, codeIndex);
+            // getCodeFromCell() prefixes "In[n]:\n"; drop that first line.
+            const lines = code.split('\n');
+            code = (lines.length > 1 ? lines.slice(1) : lines).join('\n');
+            code = String(code).replace(/[\u200B-\u200D\uFEFF]/g, '');
+            result.push({ type: 'code', source: code });
+            codeIndex++;
+        }
+    });
+
+    return result;
+}
+
+// Normalise line endings and drop trailing blank lines.
+function trimJupytextSource(source) {
+    const s = String(source == null ? '' : source).replace(/\r\n?/g, '\n');
+    const arr = s.split('\n');
+    while (arr.length && arr[arr.length - 1].trim() === '') arr.pop();
+    return arr.join('\n');
+}
+
+// Build a fenced-code delimiter long enough to wrap the given code
+// (handles code that itself contains backticks).
+function chooseMarkdownFence(codeText) {
+    let longest = 2;
+    codeText.split('\n').forEach(line => {
+        const m = line.match(/^`{3,}/);
+        if (m) longest = Math.max(longest, m[0].length);
+    });
+    return '`'.repeat(longest + 1);
+}
+
+// ---------- percent (.py) export ----------
+
+function buildJupytextPercentText(cells) {
+    const lines = [];
+    lines.push('# ---');
+    lines.push('# jupyter:');
+    lines.push('#   jupytext:');
+    lines.push('#     text_representation:');
+    lines.push('#       extension: .py');
+    lines.push('#       format_name: percent');
+    lines.push("#       format_version: '1.3'");
+    lines.push('#       jupytext_version: ' + JUPYTEXT_VERSION);
+    lines.push('#   kernelspec:');
+    lines.push('#     display_name: ' + JUPYTEXT_KERNEL.display_name);
+    lines.push('#     language: ' + JUPYTEXT_KERNEL.language);
+    lines.push('#     name: ' + JUPYTEXT_KERNEL.name);
+    lines.push('# ---');
+
+    cells.forEach(cell => {
+        lines.push(''); // one blank line before each cell marker
+        const body = trimJupytextSource(cell.source);
+        if (cell.type === 'markdown') {
+            lines.push('# %% [markdown]');
+            (body.length ? body.split('\n') : ['']).forEach(l => lines.push(l ? '# ' + l : '#'));
+        } else {
+            lines.push('# %%');
+            if (body.length) body.split('\n').forEach(l => lines.push(l));
+        }
+    });
+
+    return lines.join('\n') + '\n';
+}
+
+// ---------- markdown (.md) export ----------
+
+function buildJupytextMarkdownText(cells) {
+    const header = [
+        '---',
+        'jupyter:',
+        '  jupytext:',
+        '    text_representation:',
+        '      extension: .md',
+        '      format_name: markdown',
+        "      format_version: '1.3'",
+        '      jupytext_version: ' + JUPYTEXT_VERSION,
+        '  kernelspec:',
+        '    display_name: ' + JUPYTEXT_KERNEL.display_name,
+        '    language: ' + JUPYTEXT_KERNEL.language,
+        '    name: ' + JUPYTEXT_KERNEL.name,
+        '---'
+    ].join('\n');
+
+    const blocks = cells.map(cell => {
+        const body = trimJupytextSource(cell.source);
+        if (cell.type === 'markdown') {
+            return { type: 'markdown', text: body };
+        }
+        const fence = chooseMarkdownFence(body);
+        return { type: 'code', text: fence + JUPYTEXT_KERNEL.language + '\n' + body + '\n' + fence };
+    });
+
+    let out = header + '\n\n';
+    blocks.forEach((block, i) => {
+        if (i > 0) {
+            const prev = blocks[i - 1];
+            // Two consecutive markdown cells need TWO blank lines between them
+            // to remain separate jupytext cells; otherwise a single blank line.
+            out += (prev.type === 'markdown' && block.type === 'markdown') ? '\n\n\n' : '\n\n';
+        }
+        out += block.text;
+    });
+
+    return out + '\n';
+}
+
+// ---------- export entry point ----------
+
+function downloadNotebookAsJupytext(kind) {
+    const cells = collectNotebookCellsForJupytext();
+    const base = getExportFilenameBase();
+    if (kind === 'md') {
+        downloadBlob(new Blob([buildJupytextMarkdownText(cells)], { type: 'text/markdown;charset=utf-8' }), base + '.md');
+    } else {
+        downloadBlob(new Blob([buildJupytextPercentText(cells)], { type: 'text/x-python;charset=utf-8' }), base + '.py');
+    }
+}
+
+// ---------- percent (.py) import ----------
+
+function uncommentMarkdownLine(line) {
+    if (line.startsWith('# ')) return line.slice(2);
+    if (line.startsWith('#')) return line.slice(1);
+    return line;
+}
+
+// Drop a leading commented YAML header ("# ---" ... "# ---"), if present.
+function stripCommentedYamlHeader(lines) {
+    let i = 0;
+    while (i < lines.length && lines[i].trim() === '') i++;
+    if (lines[i] === undefined || lines[i].trim() !== '# ---') return lines;
+    let j = i + 1;
+    while (j < lines.length && lines[j].trim() !== '# ---') j++;
+    if (j >= lines.length) return lines;
+    return lines.slice(j + 1);
+}
+
+function parseJupytextPercent(text) {
+    const src = String(text).replace(/\r\n?/g, '\n');
+    const lines = src.split('\n');
+    const cells = [];
+    const markerRe = /^\s*#\s*%%(.*)$/;
+    let current = null;
+
+    function flush() {
+        if (!current) return;
+        const content = current.lines;
+        while (content.length && content[0].trim() === '') content.shift();
+        while (content.length && content[content.length - 1].trim() === '') content.pop();
+        const source = current.type === 'markdown'
+            ? content.map(uncommentMarkdownLine).join('\n')
+            : content.join('\n');
+        cells.push({ type: current.type, source: source });
+        current = null;
+    }
+
+    for (const line of lines) {
+        const m = line.match(markerRe);
+        if (m) {
+            flush();
+            current = { type: /\[\s*markdown\s*\]/i.test(m[1] || '') ? 'markdown' : 'code', lines: [] };
+        } else if (current) {
+            current.lines.push(line);
+        }
+        // Lines before the first marker belong to the header / preamble and are ignored.
+    }
+    flush();
+
+    if (cells.length === 0) {
+        // No "# %%" markers: treat the file as a plain script (a single code cell),
+        // stripping a possible commented jupytext header.
+        const body = stripCommentedYamlHeader(lines).join('\n').replace(/^\n+|\n+$/g, '');
+        if (body) cells.push({ type: 'code', source: body });
+    }
+
+    return cells;
+}
+
+// ---------- markdown (.md) import ----------
+
+function stripYamlFrontMatter(lines) {
+    let i = 0;
+    while (i < lines.length && lines[i].trim() === '') i++;
+    if (lines[i] === undefined || lines[i].trim() !== '---') return lines;
+    let j = i + 1;
+    while (j < lines.length && lines[j].trim() !== '---') j++;
+    if (j >= lines.length) return lines;
+    // Only strip when it really looks like a notebook header, so a Markdown file
+    // that merely starts with a horizontal rule is not mangled.
+    const block = lines.slice(i + 1, j).join('\n');
+    if (/\b(jupytext|jupyter|kernelspec|nbformat)\b/.test(block)) {
+        return lines.slice(j + 1);
+    }
+    return lines;
+}
+
+function parseJupytextMarkdown(text) {
+    const src = String(text).replace(/\r\n?/g, '\n');
+    const lines = stripYamlFrontMatter(src.split('\n'));
+
+    const cells = [];
+    let md = [];
+    let blankRun = 0;
+
+    function flushMarkdown() {
+        while (md.length && md[0].trim() === '') md.shift();
+        while (md.length && md[md.length - 1].trim() === '') md.pop();
+        if (md.length) cells.push({ type: 'markdown', source: md.join('\n') });
+        md = [];
+    }
+
+    let i = 0;
+    while (i < lines.length) {
+        const line = lines[i];
+        const open = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+
+        if (open) {
+            // Fenced code block -> code cell.
+            flushMarkdown();
+            blankRun = 0;
+            const fenceChar = open[1][0];
+            const fenceLen = open[1].length;
+            const codeLines = [];
+            i++;
+            while (i < lines.length) {
+                const close = lines[i].match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+                if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {
+                    i++;
+                    break;
+                }
+                codeLines.push(lines[i]);
+                i++;
+            }
+            while (codeLines.length && codeLines[0].trim() === '') codeLines.shift();
+            while (codeLines.length && codeLines[codeLines.length - 1].trim() === '') codeLines.pop();
+            cells.push({ type: 'code', source: codeLines.join('\n') });
+            continue;
+        }
+
+        if (line.trim() === '') {
+            blankRun++;
+            md.push(line);
+            if (blankRun >= 2) { // 2+ consecutive blank lines end a markdown cell
+                flushMarkdown();
+                blankRun = 0;
+            }
+            i++;
+            continue;
+        }
+
+        blankRun = 0;
+        md.push(line);
+        i++;
+    }
+    flushMarkdown();
+
+    return cells;
+}
+
+// ---------- import entry point ----------
+
+// Import a jupytext file. `kind` is 'md' or 'percent'; when omitted it is
+// auto-detected from the file name / content.
+function importFromJupytext(file, kind) {
+    const reader = new FileReader();
+    reader.onload = event => {
+        try {
+            const text = event.target.result;
+            let resolved = kind;
+            if (!resolved) {
+                const lower = (file.name || '').toLowerCase();
+                if (lower.endsWith('.md')) resolved = 'md';
+                else if (lower.endsWith('.py')) resolved = 'percent';
+                else resolved = /^\s*#\s*%%/m.test(text) ? 'percent' : 'md';
+            }
+
+            const cells = resolved === 'md' ? parseJupytextMarkdown(text) : parseJupytextPercent(text);
+            if (!cells.length) {
+                alert('No cells were found in the file.');
+                return;
+            }
+
+            const container = document.querySelector('.nb-worksheet');
+            if (!container) throw new Error('Notebook container not found');
+
+            const shouldWipe = confirm('Wipe existing content before import?');
+            if (shouldWipe) container.innerHTML = '';
+
+            cells.forEach(cellData => {
+                if (cellData.type === 'markdown') {
+                    container.appendChild(createMarkdownCell(cellData.source));
+                } else {
+                    const codeCell = createCodeCell(cellData.source);
+                    container.appendChild(codeCell);
+                    addControlBar(codeCell);
+                }
+            });
+
+            // Reprocess after import (same delays as importFromIPYNB).
+            setTimeout(reprocessNotebook, 500);
+            setTimeout(reprocessNotebook, 1500);
+        } catch (error) {
+            console.error('Error importing jupytext file:', error);
+            alert('Failed to import the file. See the console for details.');
         }
     };
     reader.readAsText(file);
